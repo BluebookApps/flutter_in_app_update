@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/services.dart';
 
 /// Status of a download/install.
@@ -18,6 +19,14 @@ enum InstallStatus {
 
   const InstallStatus(this.value);
   final int value;
+
+  /// The status with this [value]; [unknown] for any other.
+  static InstallStatus fromValue(Object? value) {
+    for (final status in values) {
+      if (status.value == value) return status;
+    }
+    return unknown;
+  }
 }
 
 /// Availability of an update for the requested package.
@@ -73,41 +82,46 @@ class InAppUpdate {
           ?.map<int>((e) => e as int)
           .toList(),
       availableVersionCode: result['availableVersionCode'],
-      installStatus: InstallStatus.values
-          .firstWhere((element) => element.value == result['installStatus']),
+      installStatus: InstallStatus.fromValue(result['installStatus']),
       packageName: result['packageName'],
       clientVersionStalenessDays: result['clientVersionStalenessDays'],
       updatePriority: result['updatePriority'],
+      bytesDownloaded: _toInt(result['bytesDownloaded']),
+      totalBytesToDownload: _toInt(result['totalBytesToDownload']),
     );
   }
 
-  static Stream<InstallStatus> get installUpdateListener {
+  /// Every state of a flexible update's download and install, with its
+  /// progress ([InstallState.bytesDownloaded] of
+  /// [InstallState.totalBytesToDownload]).
+  static Stream<InstallState> get installStateListener {
     return _installListener
         .receiveBroadcastStream()
-        .cast<int>()
-        .map((int value) {
-      switch (value) {
-        case 0:
-          return InstallStatus.unknown;
-        case 1:
-          return InstallStatus.pending;
-        case 2:
-          return InstallStatus.downloading;
-        case 3:
-          return InstallStatus.installing;
-        case 4:
-          return InstallStatus.installed;
-        case 5:
-          return InstallStatus.failed;
-        case 6:
-          return InstallStatus.canceled;
-        case 11:
-          return InstallStatus.downloaded;
-        default:
-          return InstallStatus.unknown;
-      }
-    });
+        .map(installStateFromEvent);
   }
+
+  /// The [InstallStatus] of every state of [installStateListener].
+  static Stream<InstallStatus> get installUpdateListener {
+    return installStateListener.map((state) => state.installStatus);
+  }
+
+  /// Reads one event of the state channel: a map (status and progress) or,
+  /// from older native code, just the status.
+  @visibleForTesting
+  static InstallState installStateFromEvent(dynamic event) {
+    if (event is Map) {
+      return InstallState(
+        installStatus: InstallStatus.fromValue(event['installStatus']),
+        bytesDownloaded: _toInt(event['bytesDownloaded']),
+        totalBytesToDownload: _toInt(event['totalBytesToDownload']),
+        installErrorCode: _toInt(event['installErrorCode']),
+        packageName: event['packageName'] is String ? event['packageName'] : '',
+      );
+    }
+    return InstallState(installStatus: InstallStatus.fromValue(event));
+  }
+
+  static int _toInt(Object? value) => value is num ? value.toInt() : 0;
 
   /// Performs an immediate update that is entirely handled by the Play API.
   ///
@@ -151,7 +165,9 @@ class InAppUpdate {
 
   /// Installs the update downloaded via [startFlexibleUpdate].
   ///
-  /// [startFlexibleUpdate] has to be completed successfully.
+  /// [startFlexibleUpdate] has to be completed successfully. On success Play
+  /// restarts the app (usually before this completes); a failure throws a
+  /// [PlatformException] with the code `COMPLETE_UPDATE_FAILED`.
   static Future<void> completeFlexibleUpdate() async {
     return await _channel.invokeMethod('completeFlexibleUpdate');
   }
@@ -210,6 +226,12 @@ class AppUpdateInfo {
   /// this is null.
   final int? clientVersionStalenessDays;
 
+  /// Bytes of the update downloaded so far (an update in progress).
+  final int bytesDownloaded;
+
+  /// Total bytes of the update download; 0 while unknown.
+  final int totalBytesToDownload;
+
   AppUpdateInfo({
     required this.updateAvailability,
     required this.immediateUpdateAllowed,
@@ -221,6 +243,8 @@ class AppUpdateInfo {
     required this.packageName,
     required this.clientVersionStalenessDays,
     required this.updatePriority,
+    this.bytesDownloaded = 0,
+    this.totalBytesToDownload = 0,
   });
 
   @override
@@ -238,7 +262,9 @@ class AppUpdateInfo {
           installStatus == other.installStatus &&
           packageName == other.packageName &&
           clientVersionStalenessDays == other.clientVersionStalenessDays &&
-          updatePriority == other.updatePriority;
+          updatePriority == other.updatePriority &&
+          bytesDownloaded == other.bytesDownloaded &&
+          totalBytesToDownload == other.totalBytesToDownload;
 
   @override
   int get hashCode =>
@@ -251,7 +277,9 @@ class AppUpdateInfo {
       installStatus.hashCode ^
       packageName.hashCode ^
       clientVersionStalenessDays.hashCode ^
-      updatePriority.hashCode;
+      updatePriority.hashCode ^
+      bytesDownloaded.hashCode ^
+      totalBytesToDownload.hashCode;
 
   @override
   String toString() =>
@@ -264,5 +292,59 @@ class AppUpdateInfo {
       'installStatus: $installStatus, '
       'packageName: $packageName, '
       'clientVersionStalenessDays: $clientVersionStalenessDays, '
-      'updatePriority: $updatePriority}';
+      'updatePriority: $updatePriority, '
+      'bytesDownloaded: $bytesDownloaded, '
+      'totalBytesToDownload: $totalBytesToDownload}';
+}
+
+/// A state of a flexible update's download and install.
+///
+/// For more information, see its corresponding page on
+/// [Android Developers](https://developer.android.com/reference/com/google/android/play/core/install/InstallState).
+class InstallState {
+  const InstallState({
+    required this.installStatus,
+    this.bytesDownloaded = 0,
+    this.totalBytesToDownload = 0,
+    this.installErrorCode = 0,
+    this.packageName = '',
+  });
+
+  final InstallStatus installStatus;
+
+  /// Bytes downloaded so far.
+  final int bytesDownloaded;
+
+  /// Total bytes to download; 0 while unknown.
+  final int totalBytesToDownload;
+
+  /// `InstallErrorCode` of the Play library; 0 = no error.
+  final int installErrorCode;
+
+  final String packageName;
+
+  /// The download done, from 0 to 1; null while the size is unknown.
+  double? get progress => totalBytesToDownload > 0
+      ? (bytesDownloaded / totalBytesToDownload).clamp(0.0, 1.0)
+      : null;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is InstallState &&
+          installStatus == other.installStatus &&
+          bytesDownloaded == other.bytesDownloaded &&
+          totalBytesToDownload == other.totalBytesToDownload &&
+          installErrorCode == other.installErrorCode &&
+          packageName == other.packageName;
+
+  @override
+  int get hashCode => Object.hash(installStatus, bytesDownloaded,
+      totalBytesToDownload, installErrorCode, packageName);
+
+  @override
+  String toString() => 'InstallState{installStatus: $installStatus, '
+      'bytesDownloaded: $bytesDownloaded, '
+      'totalBytesToDownload: $totalBytesToDownload, '
+      'installErrorCode: $installErrorCode, packageName: $packageName}';
 }

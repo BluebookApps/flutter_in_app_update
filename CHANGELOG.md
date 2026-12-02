@@ -1,3 +1,12 @@
+## 5.0.0+progress.1 (fork BluebookApps)
+- `InAppUpdate.installStateListener`: every state of a flexible update with its download progress (`InstallState.bytesDownloaded`, `totalBytesToDownload`, `progress`, `installErrorCode`). `installUpdateListener` keeps working.
+- `AppUpdateInfo.bytesDownloaded` and `totalBytesToDownload`.
+- One `AppUpdateManager` and one install listener for the whole engine: the listener of `onAttachedToEngine` was never registered (no manager yet) and every `startFlexibleUpdate` added another one.
+- The activity lifecycle callbacks are registered once (before: once per `checkForUpdate`, so an immediate update in progress restarted once per check).
+- `startFlexibleUpdate` / `performImmediateUpdate` answer an error when Play does not start the flow (an `AppUpdateInfo` starts a flow only once) instead of waiting forever; a flexible download canceled or failed also answers.
+- Missing activity or `checkForUpdate` answers the error without throwing after it ("Reply already submitted").
+- `completeFlexibleUpdate` answers a failure (`COMPLETE_UPDATE_FAILED`).
+
 ## 5.0.0
 - **Breaking:** requires Flutter 3.44 / Dart 3.12 or newer.
 - Migrate to Flutter's built-in Kotlin: the plugin no longer applies the Kotlin Gradle Plugin or declares its classpath, and uses the `kotlin { compilerOptions }` DSL instead of `kotlinOptions` (fixes #137)

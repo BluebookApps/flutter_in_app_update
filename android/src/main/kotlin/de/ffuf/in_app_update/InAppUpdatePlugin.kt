@@ -12,6 +12,7 @@ import com.google.android.play.core.appupdate.AppUpdateInfo
 import com.google.android.play.core.appupdate.AppUpdateManager
 import com.google.android.play.core.appupdate.AppUpdateManagerFactory
 import com.google.android.play.core.appupdate.AppUpdateOptions
+import com.google.android.play.core.install.InstallState
 import com.google.android.play.core.install.InstallStateUpdatedListener
 import com.google.android.play.core.install.model.*
 import io.flutter.embedding.engine.plugins.FlutterPlugin
@@ -24,11 +25,6 @@ import io.flutter.plugin.common.MethodChannel.MethodCallHandler
 import io.flutter.plugin.common.MethodChannel.Result
 import io.flutter.plugin.common.PluginRegistry
 
-interface ActivityProvider {
-    fun addActivityResultListener(callback: PluginRegistry.ActivityResultListener)
-    fun activity(): Activity
-}
-
 class InAppUpdatePlugin : FlutterPlugin, MethodCallHandler,
     PluginRegistry.ActivityResultListener, Application.ActivityLifecycleCallbacks, ActivityAware,
     EventChannel.StreamHandler {
@@ -39,8 +35,23 @@ class InAppUpdatePlugin : FlutterPlugin, MethodCallHandler,
 
     private lateinit var channel: MethodChannel
     private lateinit var event: EventChannel
-    private lateinit var installStateUpdatedListener: InstallStateUpdatedListener
     private var installStateSink: EventChannel.EventSink? = null
+
+    /**
+     * The only install state listener, registered once on the manager: sends
+     * every state (with the download progress) to Dart and finishes the
+     * pending flexible update.
+     */
+    private val installStateUpdatedListener =
+        InstallStateUpdatedListener { state -> onInstallState(state) }
+
+    private var activityBinding: ActivityPluginBinding? = null
+    private var lifecycleApplication: Application? = null
+
+    private var updateResult: Result? = null
+    private var appUpdateType: Int? = null
+    private var appUpdateInfo: AppUpdateInfo? = null
+    private var appUpdateManager: AppUpdateManager? = null
 
     override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
         installStateSink = events
@@ -50,35 +61,54 @@ class InAppUpdatePlugin : FlutterPlugin, MethodCallHandler,
         installStateSink = null
     }
 
-    private fun addState(status: Int){
-        installStateSink?.success(status)
+    private fun onInstallState(state: InstallState) {
+        installStateSink?.success(
+            mapOf(
+                "installStatus" to state.installStatus(),
+                "bytesDownloaded" to state.bytesDownloaded(),
+                "totalBytesToDownload" to state.totalBytesToDownload(),
+                "installErrorCode" to state.installErrorCode(),
+                "packageName" to state.packageName()
+            )
+        )
+        if (appUpdateType != AppUpdateType.FLEXIBLE) return
+        val pending = updateResult ?: return
+        when {
+            state.installStatus() == InstallStatus.DOWNLOADED -> {
+                updateResult = null
+                pending.success(null)
+            }
+            state.installErrorCode() != InstallErrorCode.NO_ERROR -> {
+                updateResult = null
+                pending.error("IN_APP_UPDATE_FAILED", state.installErrorCode().toString(), null)
+            }
+            state.installStatus() == InstallStatus.FAILED -> {
+                updateResult = null
+                pending.error("IN_APP_UPDATE_FAILED", "The download failed.", null)
+            }
+            state.installStatus() == InstallStatus.CANCELED -> {
+                updateResult = null
+                pending.error("USER_DENIED_UPDATE", "The download was canceled.", null)
+            }
+        }
     }
 
     override fun onAttachedToEngine(flutterPluginBinding: FlutterPlugin.FlutterPluginBinding) {
         channel = MethodChannel(flutterPluginBinding.binaryMessenger, "de.ffuf.in_app_update/methods")
         channel.setMethodCallHandler(this)
 
-        event = EventChannel(flutterPluginBinding.binaryMessenger,"de.ffuf.in_app_update/stateEvents" )
+        event = EventChannel(flutterPluginBinding.binaryMessenger, "de.ffuf.in_app_update/stateEvents")
         event.setStreamHandler(this)
-
-        installStateUpdatedListener = InstallStateUpdatedListener { installState ->
-            addState(installState.installStatus())
-        }
-        appUpdateManager?.registerListener(installStateUpdatedListener)
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         channel.setMethodCallHandler(null)
         event.setStreamHandler(null)
         appUpdateManager?.unregisterListener(installStateUpdatedListener)
+        appUpdateManager = null
+        lifecycleApplication?.unregisterActivityLifecycleCallbacks(this)
+        lifecycleApplication = null
     }
-
-    private var activityProvider: ActivityProvider? = null
-
-    private var updateResult: Result? = null
-    private var appUpdateType: Int? = null
-    private var appUpdateInfo: AppUpdateInfo? = null
-    private var appUpdateManager: AppUpdateManager? = null
 
     override fun onMethodCall(call: MethodCall, result: Result) {
         when (call.method) {
@@ -91,69 +121,54 @@ class InAppUpdatePlugin : FlutterPlugin, MethodCallHandler,
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
-        if (requestCode == REQUEST_CODE_START_UPDATE) {
-            if (appUpdateType == AppUpdateType.IMMEDIATE) {
-                when (resultCode) {
-                    RESULT_CANCELED -> {
-                        updateResult?.error("USER_DENIED_UPDATE", resultCode.toString(), null)
-                    }
-                    RESULT_OK -> {
-                        updateResult?.success(null)
-                    }
-                    ActivityResult.RESULT_IN_APP_UPDATE_FAILED -> {
-                        updateResult?.error("IN_APP_UPDATE_FAILED", "Some other error prevented either the user from providing consent or the update to proceed.", null)
-                    }
+        if (requestCode != REQUEST_CODE_START_UPDATE) return false
+        if (appUpdateType == AppUpdateType.IMMEDIATE) {
+            when (resultCode) {
+                RESULT_CANCELED -> {
+                    updateResult?.error("USER_DENIED_UPDATE", resultCode.toString(), null)
                 }
-                updateResult = null
-                return true
-            } else if (appUpdateType == AppUpdateType.FLEXIBLE) {
-                when (resultCode) {
-                    RESULT_CANCELED -> {
-                        updateResult?.error("USER_DENIED_UPDATE", resultCode.toString(), null)
-                        updateResult = null
-                    }
-                    ActivityResult.RESULT_IN_APP_UPDATE_FAILED -> {
-                        updateResult?.error("IN_APP_UPDATE_FAILED", resultCode.toString(), null)
-                        updateResult = null
-                    }
+                RESULT_OK -> {
+                    updateResult?.success(null)
                 }
-                return true
+                else -> {
+                    updateResult?.error("IN_APP_UPDATE_FAILED", "Some other error prevented either the user from providing consent or the update to proceed.", null)
+                }
+            }
+            updateResult = null
+        } else if (appUpdateType == AppUpdateType.FLEXIBLE) {
+            // RESULT_OK = the player accepted: the result waits for the
+            // download (DOWNLOADED in onInstallState).
+            when (resultCode) {
+                RESULT_CANCELED -> {
+                    updateResult?.error("USER_DENIED_UPDATE", resultCode.toString(), null)
+                    updateResult = null
+                }
+                ActivityResult.RESULT_IN_APP_UPDATE_FAILED -> {
+                    updateResult?.error("IN_APP_UPDATE_FAILED", resultCode.toString(), null)
+                    updateResult = null
+                }
             }
         }
-        return false
+        return true
     }
 
-
     override fun onAttachedToActivity(activityPluginBinding: ActivityPluginBinding) {
-        activityProvider = object : ActivityProvider {
-            override fun addActivityResultListener(callback: PluginRegistry.ActivityResultListener) {
-                activityPluginBinding.addActivityResultListener(callback)
-            }
-
-            override fun activity(): Activity {
-                return activityPluginBinding.activity
-            }
-        }
+        activityBinding = activityPluginBinding
+        activityPluginBinding.addActivityResultListener(this)
     }
 
     override fun onDetachedFromActivityForConfigChanges() {
-        activityProvider = null
+        activityBinding?.removeActivityResultListener(this)
+        activityBinding = null
     }
 
     override fun onReattachedToActivityForConfigChanges(activityPluginBinding: ActivityPluginBinding) {
-        activityProvider = object : ActivityProvider {
-            override fun addActivityResultListener(callback: PluginRegistry.ActivityResultListener) {
-                activityPluginBinding.addActivityResultListener(callback)
-            }
-
-            override fun activity(): Activity {
-                return activityPluginBinding.activity
-            }
-        }
+        onAttachedToActivity(activityPluginBinding)
     }
 
     override fun onDetachedFromActivity() {
-        activityProvider = null
+        activityBinding?.removeActivityResultListener(this)
+        activityBinding = null
     }
 
     override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {}
@@ -169,115 +184,146 @@ class InAppUpdatePlugin : FlutterPlugin, MethodCallHandler,
     override fun onActivityStopped(activity: Activity) {}
 
     override fun onActivityResumed(activity: Activity) {
-        appUpdateManager
-            ?.appUpdateInfo
-            ?.addOnSuccessListener { appUpdateInfo ->
-                if (appUpdateInfo.updateAvailability()
-                    == UpdateAvailability.DEVELOPER_TRIGGERED_UPDATE_IN_PROGRESS
-                    && appUpdateType == AppUpdateType.IMMEDIATE
-                ) {
-                    try {
-                        appUpdateManager?.startUpdateFlowForResult(
-                            appUpdateInfo,
-                            activity,
-                            AppUpdateOptions.defaultOptions(AppUpdateType.IMMEDIATE),
-                            REQUEST_CODE_START_UPDATE
-                        )
-                    } catch (e: SendIntentException) {
-                        Log.e("in_app_update", "Could not start update flow", e)
-                    }
+        if (appUpdateType != AppUpdateType.IMMEDIATE) return
+        val manager = appUpdateManager ?: return
+        manager.appUpdateInfo.addOnSuccessListener { info ->
+            if (info.updateAvailability() == UpdateAvailability.DEVELOPER_TRIGGERED_UPDATE_IN_PROGRESS) {
+                try {
+                    manager.startUpdateFlowForResult(
+                        info,
+                        activity,
+                        AppUpdateOptions.defaultOptions(AppUpdateType.IMMEDIATE),
+                        REQUEST_CODE_START_UPDATE
+                    )
+                } catch (e: SendIntentException) {
+                    Log.e("in_app_update", "Could not start update flow", e)
                 }
             }
-    }
-
-    private fun performImmediateUpdate(result: Result) = checkAppState(result) {
-        appUpdateType = AppUpdateType.IMMEDIATE
-        updateResult = result
-
-        appUpdateManager?.startUpdateFlowForResult(
-            appUpdateInfo!!,
-            activityProvider!!.activity(),
-            AppUpdateOptions.defaultOptions(AppUpdateType.IMMEDIATE),
-            REQUEST_CODE_START_UPDATE
-        )
-    }
-
-    private fun checkAppState(result: Result, block: () -> Unit) {
-        requireNotNull(appUpdateInfo) {
-            result.error("REQUIRE_CHECK_FOR_UPDATE", "Call checkForUpdate first!", null)
         }
-        requireNotNull(activityProvider?.activity()) {
+    }
+
+    /** The manager, created once (with the listener) for the whole engine. */
+    private fun manager(activity: Activity): AppUpdateManager {
+        appUpdateManager?.let { return it }
+        val created = AppUpdateManagerFactory.create(activity.applicationContext)
+        created.registerListener(installStateUpdatedListener)
+        appUpdateManager = created
+        return created
+    }
+
+    /**
+     * Runs [block] with what a flow needs, or answers the error (instead of
+     * throwing after answering, which crashed with "Reply already submitted").
+     */
+    private fun checkAppState(
+        result: Result,
+        block: (manager: AppUpdateManager, info: AppUpdateInfo, activity: Activity) -> Unit
+    ) {
+        val manager = appUpdateManager
+        val info = appUpdateInfo
+        if (manager == null || info == null) {
+            result.error("REQUIRE_CHECK_FOR_UPDATE", "Call checkForUpdate first!", null)
+            return
+        }
+        val activity = activityBinding?.activity
+        if (activity == null) {
             result.error("REQUIRE_FOREGROUND_ACTIVITY", "in_app_update requires a foreground activity", null)
+            return
         }
-        requireNotNull(appUpdateManager) {
-            result.error("REQUIRE_CHECK_FOR_UPDATE", "Call checkForUpdate first!", null)
-        }
-        block()
+        block(manager, info, activity)
     }
 
-    private fun startFlexibleUpdate(result: Result) = checkAppState(result) {
-        appUpdateType = AppUpdateType.FLEXIBLE
+    /**
+     * Starts Play's flow. An AppUpdateInfo starts a flow only once, and a flow
+     * that does not start used to leave the Dart future waiting forever.
+     */
+    private fun startFlow(
+        manager: AppUpdateManager,
+        info: AppUpdateInfo,
+        activity: Activity,
+        type: Int,
+        result: Result
+    ) {
+        // A call still waiting (another flow) is answered, never left hanging.
+        updateResult?.error("IN_APP_UPDATE_FAILED", "Replaced by a new update flow.", null)
+        appUpdateType = type
         updateResult = result
-        appUpdateManager?.startUpdateFlowForResult(
-            appUpdateInfo!!,
-            activityProvider!!.activity(),
-            AppUpdateOptions.defaultOptions(AppUpdateType.FLEXIBLE),
-            REQUEST_CODE_START_UPDATE
-        )
-
-        appUpdateManager?.registerListener { state ->
-            addState(state.installStatus())
-            if (state.installStatus() == InstallStatus.DOWNLOADED) {
-                updateResult?.success(null)
+        try {
+            val started = manager.startUpdateFlowForResult(
+                info,
+                activity,
+                AppUpdateOptions.defaultOptions(type),
+                REQUEST_CODE_START_UPDATE
+            )
+            if (!started) {
                 updateResult = null
-            } else if (state.installErrorCode() != InstallErrorCode.NO_ERROR) {
-                updateResult?.error(
-                    "Error during installation",
-                    state.installErrorCode().toString(),
+                result.error(
+                    "IN_APP_UPDATE_FAILED",
+                    "The update flow did not start: no update allowed for this AppUpdateInfo (call checkForUpdate again).",
                     null
                 )
-                updateResult = null
             }
+        } catch (e: SendIntentException) {
+            updateResult = null
+            result.error("IN_APP_UPDATE_FAILED", e.message, null)
         }
     }
 
-    private fun completeFlexibleUpdate(result: Result) = checkAppState(result) {
-        appUpdateManager?.completeUpdate()
+    private fun performImmediateUpdate(result: Result) = checkAppState(result) { manager, info, activity ->
+        startFlow(manager, info, activity, AppUpdateType.IMMEDIATE, result)
+    }
+
+    private fun startFlexibleUpdate(result: Result) = checkAppState(result) { manager, info, activity ->
+        startFlow(manager, info, activity, AppUpdateType.FLEXIBLE, result)
+    }
+
+    private fun completeFlexibleUpdate(result: Result) {
+        val manager = appUpdateManager
+        if (manager == null) {
+            result.error("REQUIRE_CHECK_FOR_UPDATE", "Call checkForUpdate first!", null)
+            return
+        }
+        // On success Play restarts the app, usually before this answers.
+        manager.completeUpdate()
+            .addOnSuccessListener { result.success(null) }
+            .addOnFailureListener { result.error("COMPLETE_UPDATE_FAILED", it.message, null) }
     }
 
     private fun checkForUpdate(result: Result) {
-        requireNotNull(activityProvider?.activity()) {
+        val activity = activityBinding?.activity
+        if (activity == null) {
             result.error("REQUIRE_FOREGROUND_ACTIVITY", "in_app_update requires a foreground activity", null)
+            return
+        }
+        // Once: registered on every check, it restarted the immediate flow
+        // once per check made.
+        if (lifecycleApplication == null) {
+            lifecycleApplication = activity.application
+            lifecycleApplication?.registerActivityLifecycleCallbacks(this)
         }
 
-        activityProvider?.addActivityResultListener(this)
-        activityProvider?.activity()?.application?.registerActivityLifecycleCallbacks(this)
-
-        appUpdateManager = AppUpdateManagerFactory.create(activityProvider!!.activity())
-
-        // Returns an intent object that you use to check for an update.
-        val appUpdateInfoTask = appUpdateManager!!.appUpdateInfo
-
-        // Checks that the platform will allow the specified type of update.
-        appUpdateInfoTask.addOnSuccessListener { info ->
-            appUpdateInfo = info
-            result.success(
-                mapOf(
-                    "updateAvailability" to info.updateAvailability(),
-                    "immediateAllowed" to info.isUpdateTypeAllowed(AppUpdateType.IMMEDIATE),
-                    "immediateAllowedPreconditions" to info.getFailedUpdatePreconditions(AppUpdateOptions.defaultOptions(AppUpdateType.IMMEDIATE)).map { it.toInt() }.toList(),
-                    "flexibleAllowed" to info.isUpdateTypeAllowed(AppUpdateType.FLEXIBLE),
-                    "flexibleAllowedPreconditions" to info.getFailedUpdatePreconditions(AppUpdateOptions.defaultOptions(AppUpdateType.FLEXIBLE)).map { it.toInt() }.toList(),
-                    "availableVersionCode" to info.availableVersionCode(), //Nullable according to docs
-                    "installStatus" to info.installStatus(),
-                    "packageName" to info.packageName(),
-                    "clientVersionStalenessDays" to info.clientVersionStalenessDays(), //Nullable according to docs
-                    "updatePriority" to info.updatePriority()
+        manager(activity).appUpdateInfo
+            .addOnSuccessListener { info ->
+                appUpdateInfo = info
+                result.success(
+                    mapOf(
+                        "updateAvailability" to info.updateAvailability(),
+                        "immediateAllowed" to info.isUpdateTypeAllowed(AppUpdateType.IMMEDIATE),
+                        "immediateAllowedPreconditions" to info.getFailedUpdatePreconditions(AppUpdateOptions.defaultOptions(AppUpdateType.IMMEDIATE)).map { it.toInt() }.toList(),
+                        "flexibleAllowed" to info.isUpdateTypeAllowed(AppUpdateType.FLEXIBLE),
+                        "flexibleAllowedPreconditions" to info.getFailedUpdatePreconditions(AppUpdateOptions.defaultOptions(AppUpdateType.FLEXIBLE)).map { it.toInt() }.toList(),
+                        "availableVersionCode" to info.availableVersionCode(), //Nullable according to docs
+                        "installStatus" to info.installStatus(),
+                        "packageName" to info.packageName(),
+                        "clientVersionStalenessDays" to info.clientVersionStalenessDays(), //Nullable according to docs
+                        "updatePriority" to info.updatePriority(),
+                        "bytesDownloaded" to info.bytesDownloaded(),
+                        "totalBytesToDownload" to info.totalBytesToDownload()
+                    )
                 )
-            )
-        }
-        appUpdateInfoTask.addOnFailureListener {
-            result.error("TASK_FAILURE", it.message, null)
-        }
+            }
+            .addOnFailureListener {
+                result.error("TASK_FAILURE", it.message, null)
+            }
     }
 }

@@ -39,3 +39,12 @@ https://developer.android.com/guide/playcore/in-app-updates/test
 
 ## Update does not work on old Android versions
 In App Updates are only available from API Versions >= 21, as mentioned [here](https://developer.android.com/guide/playcore/in-app-updates).
+
+## Download progress (fork BluebookApps)
+
+```dart
+InAppUpdate.installStateListener.listen((state) {
+  // state.installStatus, state.bytesDownloaded, state.totalBytesToDownload
+  final progress = state.progress; // 0..1, null while the size is unknown
+});
+```
